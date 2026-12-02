@@ -55,6 +55,27 @@ class StreamInfo:
                     continue
         return 0.0
 
+    @property
+    def is_vfr(self) -> bool:
+        """是否可变帧率（VFR）。
+
+        VFR 素材 avg_frame_rate 与 r_frame_rate 通常差距明显（如本机的教学录屏：
+        r=60 但 avg≈24）。这类片段**不能参与策略D的混拼**：未重编码段保留 VFR
+        时间戳，与重编码段的 CFR 时间戳混在一起时 concat 会产生非单调时间戳，
+        解码器读到错误的 SPS/PPS，表现为"成片只能播放一半"。
+        """
+        if not self.r_frame_rate or not self.avg_frame_rate:
+            return False
+        try:
+            r = float(Fraction(self.r_frame_rate))
+            avg = float(Fraction(self.avg_frame_rate))
+        except (ValueError, ZeroDivisionError):  # noqa: BLE001
+            return False
+        if r <= 0 or avg <= 0:
+            return False
+        # 差距超过 10% 即视为 VFR（CFR 两者应几乎相等）
+        return abs(r - avg) / r > 0.10
+
     def video_signature(self) -> tuple:
         """用于判断两个视频流能否无损串接的关键参数。"""
         return (self.codec_name, self.width, self.height, self.pix_fmt, self.profile)
@@ -99,6 +120,11 @@ class MediaInfo:
     @property
     def fps(self) -> float:
         return self.video.fps if self.video else 0.0
+
+    @property
+    def is_vfr(self) -> bool:
+        """该片段的视频流是否为可变帧率。"""
+        return bool(self.video and self.video.is_vfr)
 
     def summary(self) -> str:
         if self.probe_error:
@@ -407,6 +433,11 @@ class ConsistencyReport:
         """
         if not self.items:
             return [], []
+        # VFR 素材禁止策略D混拼：未重编码段与重编码段时间戳体系不同，
+        # concat 后会产生非单调时间戳与 SPS/PPS 冲突（成片只能播放一半）。
+        # 全部归一化（策略B）是唯一稳妥路径。
+        if any(i.is_vfr for i in self.items):
+            return list(self.items), []
         sig, maj = self.majority_group()
         if sig is None or len(maj) * 2 < len(self.items):
             return list(self.items), []
